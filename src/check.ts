@@ -63,6 +63,7 @@ export async function checkDocs(params: CheckDocsParams): Promise<DocsCheckResul
       matchedDocs: fetchedDocs,
       activeRules: resolved.activeRules,
       suggest: options.suggest ?? 'analysis',
+      docsContext: options.docsContext,
     },
     options,
   )

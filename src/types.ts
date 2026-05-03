@@ -62,10 +62,39 @@ export interface DocsCheckResult {
 
 export type SuggestMode = 'analysis' | 'patch'
 
+export interface DocsStyleSample {
+  /** Path of the sample file (for the model's reference). */
+  path: string
+  /** Full file contents — frontmatter, MDX components, prose all included. */
+  content: string
+}
+
+export interface OverlappingPR {
+  number: number
+  title: string
+  url: string
+}
+
+/**
+ * Extra context the engine passes to the LLM:
+ * - `styleSamples`: representative docs files so the model knows house style
+ *   (frontmatter shape, MDX components in use, voice). Used when generating
+ *   patches so they don't get rejected on style.
+ * - `existingOpenPRsByDoc`: docs files that already have open PRs against them
+ *   in the docs repo. The model is told to skip flagging when a likely-overlap
+ *   exists, so we don't recommend changes that conflict with in-flight work.
+ */
+export interface DocsContext {
+  styleSamples?: DocsStyleSample[]
+  existingOpenPRsByDoc?: Record<string, OverlappingPR[]>
+}
+
 export interface CheckDocsOptions {
   suggest?: SuggestMode
   model?: string
   effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
   maxDocsFiles?: number
   systemPromptExtra?: string
+  /** New in v0.2.0 — see DocsContext. */
+  docsContext?: DocsContext
 }

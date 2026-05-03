@@ -4,6 +4,7 @@ import type {
   ChangedFile,
   CheckDocsOptions,
   Diff,
+  DocsContext,
   Finding,
   MappingRule,
   SuggestMode,
@@ -19,6 +20,7 @@ interface AnalysisInput {
   matchedDocs: Array<{ path: string; content: string }>
   activeRules: MappingRule[]
   suggest: SuggestMode
+  docsContext?: DocsContext
 }
 
 interface AnalysisOutput {
@@ -39,6 +41,8 @@ You will receive:
 - The diff of source files affected by the change
 - The current contents of documentation files that may be related, based on a path-mapping configuration the user has set up
 - The mapping rules that linked these source paths to these doc paths
+- (Optional) Sample docs files showing house style — frontmatter conventions, MDX components in use, voice. When suggesting patches, match these conventions exactly.
+- (Optional) A list of docs files that already have OPEN PRs against them in the docs repo. If the change you would propose likely overlaps with the in-flight PR, return needsUpdate: false for that file — do not duplicate or conflict with work-in-progress.
 
 Your job, for each docs file you are given, is to decide whether the code change actually makes that doc stale, incorrect, or incomplete.
 
@@ -48,10 +52,11 @@ Principles:
 - Be specific. If you flag a doc, name the exact section, sentence, or example that is now wrong, and explain what should change.
 - "high" severity = the doc is now factually incorrect or will mislead a user. "low" severity = the doc is still mostly correct but could be enriched (e.g. a new option exists that isn't mentioned).
 - If none of the docs files need updating, return an empty findings array. Do not invent issues to look thorough.
-- It is better to return zero findings than a noisy false positive.`
+- It is better to return zero findings than a noisy false positive.
+- When generating patches (suggest mode = "patch"): produce a unified diff that applies cleanly with \`git apply\`. Use the exact filename in the diff header. Match the house style shown in the sample files — same frontmatter shape, same MDX components, same heading and prose conventions.`
 
 function buildUserPrompt(input: AnalysisInput): string {
-  const { diff, matchedSources, matchedDocs, activeRules, suggest } = input
+  const { diff, matchedSources, matchedDocs, activeRules, suggest, docsContext } = input
 
   const parts: string[] = []
 
@@ -85,6 +90,21 @@ function buildUserPrompt(input: AnalysisInput): string {
     }
   }
 
+  // House-style samples — let the model learn frontmatter / components / voice
+  // before producing analysis or patches. Stable across runs, so they sit
+  // before the volatile per-PR content where prompt caching can hold them.
+  if (docsContext?.styleSamples && docsContext.styleSamples.length > 0) {
+    parts.push('', '# House style — sample docs files')
+    parts.push(
+      'When suggesting patches, match the conventions shown below ' +
+        '(frontmatter shape, MDX components, heading style, voice).',
+    )
+    for (const sample of docsContext.styleSamples) {
+      parts.push('', `## ${sample.path}`)
+      parts.push('```', sample.content, '```')
+    }
+  }
+
   parts.push('', '# Current documentation (may be affected)')
   if (matchedDocs.length === 0) {
     parts.push('_(no docs files matched)_')
@@ -92,6 +112,27 @@ function buildUserPrompt(input: AnalysisInput): string {
     for (const doc of matchedDocs) {
       parts.push('', `## ${doc.path}`)
       parts.push('```', doc.content, '```')
+    }
+  }
+
+  // Open-PR awareness — emitted only for docs that actually matched, so the
+  // model sees this context inline with the docs it's evaluating.
+  if (docsContext?.existingOpenPRsByDoc) {
+    const overlaps = matchedDocs
+      .map((d) => ({ path: d.path, prs: docsContext.existingOpenPRsByDoc?.[d.path] ?? [] }))
+      .filter((entry) => entry.prs.length > 0)
+    if (overlaps.length > 0) {
+      parts.push('', '# Open PRs already touching these docs')
+      parts.push(
+        'Skip flagging a doc if your proposed change would meaningfully overlap with the open PR(s) below. ' +
+          'Better to defer to in-flight human work than to suggest a duplicate or conflicting change.',
+      )
+      for (const entry of overlaps) {
+        parts.push('', `**${entry.path}**`)
+        for (const pr of entry.prs) {
+          parts.push(`- ${pr.url} — ${pr.title}`)
+        }
+      }
     }
   }
 
