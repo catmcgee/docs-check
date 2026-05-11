@@ -6,6 +6,8 @@ export { renderMarkdownComment, renderIssueBody } from './render.js'
 export type { RenderOptions } from './render.js'
 export { githubDiff, githubDocs } from './github.js'
 export type { GithubDiffParams, GithubDocsParams } from './github.js'
+export { applyEdits, applyPatch } from './edits.js'
+export type { ApplyResult } from './edits.js'
 export type {
   ChangedFile,
   CheckDocsOptions,
@@ -20,5 +22,6 @@ export type {
   OverlappingPR,
   Severity,
   SkippedReason,
+  SuggestedEdit,
   SuggestMode,
 } from './types.js'

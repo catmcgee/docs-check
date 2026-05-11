@@ -1,5 +1,6 @@
 import type Anthropic from '@anthropic-ai/sdk'
 import type { Message } from '@anthropic-ai/sdk/resources/messages'
+import { applyEdits, applyPatch, type ApplyResult } from './edits.js'
 import type {
   ChangedFile,
   CheckDocsOptions,
@@ -12,6 +13,7 @@ import type {
 
 const DEFAULT_MODEL = 'claude-opus-4-7'
 const DEFAULT_EFFORT = 'high'
+const DEFAULT_MAX_RETRIES = 2
 
 interface AnalysisInput {
   diff: Diff
@@ -53,7 +55,10 @@ Principles:
 - "high" severity = the doc is now factually incorrect or will mislead a user. "low" severity = the doc is still mostly correct but could be enriched (e.g. a new option exists that isn't mentioned).
 - If none of the docs files need updating, return an empty findings array. Do not invent issues to look thorough.
 - It is better to return zero findings than a noisy false positive.
-- When generating patches (suggest mode = "patch"): produce a unified diff that applies cleanly with \`git apply\`. Use the exact filename in the diff header. Match the house style shown in the sample files — same frontmatter shape, same MDX components, same heading and prose conventions.`
+
+Edit format guidance:
+- When generating PATCHES (suggest mode = "patch"): produce a unified diff that applies cleanly with \`git apply\`. Use the exact filename in the diff header. Keep context lines to the MINIMUM needed to uniquely anchor each hunk — typically 1–3 lines above and below the change. Long context blocks are more likely to drift from the file's actual content and cause the patch to fail. Match the house style shown in the sample files — same frontmatter shape, same MDX components, same heading and prose conventions.
+- When generating REPLACE EDITS (suggest mode = "replace"): emit one or more find/replace pairs in \`suggestedEdits\`. CRITICAL: each \`find\` string must appear EXACTLY ONCE in the target file's current content. Include just enough surrounding context inside \`find\` to make it unique — usually 1–3 lines is sufficient. Do not include leading/trailing whitespace that isn't in the file. Match the file's existing whitespace and quote characters exactly. The \`replace\` string is what \`find\` will be substituted with.`
 
 function buildUserPrompt(input: AnalysisInput): string {
   const { diff, matchedSources, matchedDocs, activeRules, suggest, docsContext } = input
@@ -90,9 +95,6 @@ function buildUserPrompt(input: AnalysisInput): string {
     }
   }
 
-  // House-style samples — let the model learn frontmatter / components / voice
-  // before producing analysis or patches. Stable across runs, so they sit
-  // before the volatile per-PR content where prompt caching can hold them.
   if (docsContext?.styleSamples && docsContext.styleSamples.length > 0) {
     parts.push('', '# House style — sample docs files')
     parts.push(
@@ -115,8 +117,6 @@ function buildUserPrompt(input: AnalysisInput): string {
     }
   }
 
-  // Open-PR awareness — emitted only for docs that actually matched, so the
-  // model sees this context inline with the docs it's evaluating.
   if (docsContext?.existingOpenPRsByDoc) {
     const overlaps = matchedDocs
       .map((d) => ({ path: d.path, prs: docsContext.existingOpenPRsByDoc?.[d.path] ?? [] }))
@@ -137,11 +137,24 @@ function buildUserPrompt(input: AnalysisInput): string {
   }
 
   parts.push('', '# Task')
+  parts.push('For each documentation file above, decide whether the code changes make it stale.')
+  if (suggest === 'patch') {
+    parts.push(
+      'For each finding, include a `suggestedPatch` containing a unified diff that updates the docs file. ' +
+        'Use exact filenames in the diff header. Use minimal context lines (1–3 above/below) — long context drifts and causes apply failures.',
+    )
+  } else if (suggest === 'replace') {
+    parts.push(
+      'For each finding, include `suggestedEdits`: an array of find/replace pairs. ' +
+        'Each `find` MUST appear exactly once in the target file. Include 1–3 lines of surrounding context inside `find` only when needed to disambiguate. ' +
+        'Match the file\'s existing whitespace and quote characters exactly. Leave `suggestedPatch` undefined.',
+    )
+  } else {
+    parts.push(
+      'Do not produce patches or edits — analysis only. Leave `suggestedPatch` and `suggestedEdits` undefined.',
+    )
+  }
   parts.push(
-    'For each documentation file above, decide whether the code changes make it stale.',
-    suggest === 'patch'
-      ? 'For each finding, also include a `suggestedPatch` containing a unified diff that updates the docs file. Use exact filenames in the diff header.'
-      : 'Do not produce patches — analysis only. Leave `suggestedPatch` undefined.',
     'Return findings only for docs that actually need updating. If nothing needs updating, return an empty findings array.',
   )
 
@@ -165,7 +178,21 @@ const findingSchema = {
     },
     suggestedPatch: {
       type: 'string',
-      description: 'Optional unified diff updating this docs file. Omit if not requested.',
+      description: 'Unified diff updating this docs file. Use only in suggest=patch mode.',
+    },
+    suggestedEdits: {
+      type: 'array',
+      description:
+        'Find/replace edits. Use only in suggest=replace mode. Each find must be unique in the file.',
+      items: {
+        type: 'object',
+        properties: {
+          find: { type: 'string' },
+          replace: { type: 'string' },
+        },
+        required: ['find', 'replace'],
+        additionalProperties: false,
+      },
     },
   },
   required: ['docsFile', 'summary', 'severity'],
@@ -188,6 +215,13 @@ const responseSchema = {
   additionalProperties: false,
 }
 
+type AnthropicMessage = { role: 'user' | 'assistant'; content: string }
+
+interface ApplyFailure {
+  finding: Finding
+  reason: string
+}
+
 export async function runAnalysis(
   anthropic: Anthropic,
   input: AnalysisInput,
@@ -195,50 +229,166 @@ export async function runAnalysis(
 ): Promise<AnalysisOutput> {
   const model = options.model ?? DEFAULT_MODEL
   const effort = options.effort ?? DEFAULT_EFFORT
+  const maxRetries = Math.max(0, options.maxApplyRetries ?? DEFAULT_MAX_RETRIES)
+  const validateEnabled = input.suggest === 'patch' || input.suggest === 'replace'
 
+  const docContentByPath = new Map(input.matchedDocs.map((d) => [d.path, d.content]))
   const userPrompt = buildUserPrompt(input)
+  const messages: AnthropicMessage[] = [{ role: 'user', content: userPrompt }]
 
-  const response = (await anthropic.messages.create({
-    model,
-    max_tokens: 16000,
-    thinking: { type: 'adaptive' },
-    output_config: {
-      effort,
-      format: { type: 'json_schema', schema: responseSchema },
-    },
-    system: [
-      {
-        type: 'text',
-        text: SYSTEM_PROMPT + (options.systemPromptExtra ? `\n\n${options.systemPromptExtra}` : ''),
-        cache_control: { type: 'ephemeral' },
+  const totalUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 }
+  let findings: Finding[] = []
+  let reasoning: string | undefined
+  let attempt = 0
+
+  // Loop: call model → validate edits/patches → if any failed and retries left,
+  // append a corrective user turn and call again. Each retry asks the model to
+  // re-produce the whole findings array with corrected edits where needed.
+  while (true) {
+    const response = (await anthropic.messages.create({
+      model,
+      max_tokens: 16000,
+      thinking: { type: 'adaptive' },
+      output_config: {
+        effort,
+        format: { type: 'json_schema', schema: responseSchema },
       },
-    ],
-    messages: [{ role: 'user', content: userPrompt }],
-  } as Parameters<typeof anthropic.messages.create>[0])) as Message
+      system: [
+        {
+          type: 'text',
+          text: SYSTEM_PROMPT + (options.systemPromptExtra ? `\n\n${options.systemPromptExtra}` : ''),
+          cache_control: { type: 'ephemeral' },
+        },
+      ],
+      messages,
+    } as Parameters<typeof anthropic.messages.create>[0])) as Message
 
-  const textBlock = response.content.find((b) => b.type === 'text')
-  if (!textBlock || textBlock.type !== 'text') {
-    throw new Error('docs-check: model returned no text block')
+    const textBlock = response.content.find((b) => b.type === 'text')
+    if (!textBlock || textBlock.type !== 'text') {
+      throw new Error('docs-check: model returned no text block')
+    }
+
+    let parsed: { findings: Finding[]; reasoning?: string }
+    try {
+      parsed = JSON.parse(textBlock.text)
+    } catch (err) {
+      throw new Error(
+        `docs-check: failed to parse model output as JSON: ${(err as Error).message}\n---\n${textBlock.text}`,
+      )
+    }
+
+    findings = parsed.findings ?? []
+    reasoning = parsed.reasoning ?? reasoning
+
+    const usage = response.usage
+    totalUsage.inputTokens += usage.input_tokens ?? 0
+    totalUsage.outputTokens += usage.output_tokens ?? 0
+    totalUsage.cacheReadTokens += usage.cache_read_input_tokens ?? 0
+    totalUsage.cacheCreationTokens += usage.cache_creation_input_tokens ?? 0
+
+    if (!validateEnabled) break
+
+    const failures = validateFindings(findings, docContentByPath, input.suggest)
+    if (failures.length === 0 || attempt >= maxRetries) break
+
+    attempt++
+    messages.push({ role: 'assistant', content: textBlock.text })
+    messages.push({
+      role: 'user',
+      content: buildRetryPrompt(failures, docContentByPath, input.suggest),
+    })
   }
 
-  let parsed: { findings: Finding[]; reasoning?: string }
-  try {
-    parsed = JSON.parse(textBlock.text)
-  } catch (err) {
-    throw new Error(
-      `docs-check: failed to parse model output as JSON: ${(err as Error).message}\n---\n${textBlock.text}`,
+  return { findings, reasoning, usage: totalUsage }
+}
+
+/**
+ * Mutates `findings` to set `applied: boolean` for each, and returns the list
+ * of failures so callers can decide whether to retry.
+ */
+function validateFindings(
+  findings: Finding[],
+  docContentByPath: Map<string, string>,
+  suggest: SuggestMode,
+): ApplyFailure[] {
+  const failures: ApplyFailure[] = []
+  for (const f of findings) {
+    const content = docContentByPath.get(f.docsFile) ?? null
+    let result: ApplyResult
+    if (suggest === 'replace') {
+      result = applyEdits(content, f.suggestedEdits)
+    } else {
+      result = applyPatch(content, f.suggestedPatch)
+    }
+    f.applied = result.ok
+    if (!result.ok) {
+      failures.push({ finding: f, reason: result.reason ?? 'unknown' })
+    }
+  }
+  return failures
+}
+
+function buildRetryPrompt(
+  failures: ApplyFailure[],
+  docContentByPath: Map<string, string>,
+  suggest: SuggestMode,
+): string {
+  const lines: string[] = []
+  lines.push(
+    'Some of the edits you proposed did not apply cleanly to the current file content.',
+    'Below is each failure with the reason and the current file contents.',
+    'Please produce a CORRECTED full findings array — keep findings whose edits applied, and fix the ones that failed.',
+    '',
+  )
+  if (suggest === 'replace') {
+    lines.push(
+      'Reminder for replace mode: each `find` string must appear EXACTLY ONCE in the file content shown below.',
+      'Match whitespace, quotes, and newlines exactly. If a multi-line find is needed for uniqueness, copy lines verbatim from the file.',
+      '',
+    )
+  } else {
+    lines.push(
+      'Reminder for patch mode: context lines must match the file content shown below character-for-character (whitespace, quotes, newlines included).',
+      'Use minimal context (1–3 lines) but ensure those lines exist verbatim in the file.',
+      '',
     )
   }
 
-  const usage = response.usage
-  return {
-    findings: parsed.findings ?? [],
-    reasoning: parsed.reasoning,
-    usage: {
-      inputTokens: usage.input_tokens ?? 0,
-      outputTokens: usage.output_tokens ?? 0,
-      cacheReadTokens: usage.cache_read_input_tokens ?? 0,
-      cacheCreationTokens: usage.cache_creation_input_tokens ?? 0,
-    },
+  for (const fail of failures) {
+    lines.push(`## ${fail.finding.docsFile}`)
+    lines.push(`Failure reason: \`${fail.reason}\``)
+    lines.push('')
+    if (suggest === 'replace' && fail.finding.suggestedEdits) {
+      lines.push('Your previous edits (which failed):')
+      for (let i = 0; i < fail.finding.suggestedEdits.length; i++) {
+        const e = fail.finding.suggestedEdits[i]!
+        lines.push(`- edit[${i}].find:`)
+        lines.push('```')
+        lines.push(e.find)
+        lines.push('```')
+        lines.push(`  edit[${i}].replace:`)
+        lines.push('```')
+        lines.push(e.replace)
+        lines.push('```')
+      }
+    } else if (fail.finding.suggestedPatch) {
+      lines.push('Your previous patch (which failed):')
+      lines.push('```diff')
+      lines.push(fail.finding.suggestedPatch)
+      lines.push('```')
+    }
+    lines.push('')
+    const content = docContentByPath.get(fail.finding.docsFile)
+    if (content != null) {
+      lines.push('Current file content:')
+      lines.push('```')
+      lines.push(content)
+      lines.push('```')
+    } else {
+      lines.push('_(file content unavailable — the file may have been deleted)_')
+    }
+    lines.push('')
   }
+
+  return lines.join('\n')
 }

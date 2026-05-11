@@ -32,11 +32,39 @@ export interface MappingRule {
 
 export type Severity = 'high' | 'low'
 
+/**
+ * A find/replace edit. `find` must appear EXACTLY ONCE in the target file —
+ * the engine rejects edits whose `find` matches zero or multiple times. Use
+ * 1–3 lines of surrounding context inside `find` to disambiguate if needed.
+ */
+export interface SuggestedEdit {
+  find: string
+  replace: string
+}
+
 export interface Finding {
   docsFile: string
   summary: string
   severity: Severity
+  /**
+   * Unified diff (when `suggest: 'patch'`). Apply with `applyPatch` or any
+   * unified-diff tool. Brittle to whitespace/context drift — prefer the
+   * `suggestedEdits` field when available.
+   */
   suggestedPatch?: string
+  /**
+   * Find/replace edits (when `suggest: 'replace'`). Apply with `applyEdits`.
+   * More tolerant than unified diffs and recommended over `suggestedPatch`.
+   */
+  suggestedEdits?: SuggestedEdit[]
+  /**
+   * True when the engine validated the proposed edit/patch against the
+   * current file content and it applied cleanly. False otherwise. Undefined
+   * when validation didn't run (e.g. `suggest: 'analysis'`). Consumers can
+   * use this to route auto-applicable findings to a PR and the rest to
+   * manual review.
+   */
+  applied?: boolean
 }
 
 export type SkippedReason =
@@ -60,7 +88,7 @@ export interface DocsCheckResult {
   }
 }
 
-export type SuggestMode = 'analysis' | 'patch'
+export type SuggestMode = 'analysis' | 'patch' | 'replace'
 
 export interface DocsStyleSample {
   /** Path of the sample file (for the model's reference). */
@@ -97,4 +125,13 @@ export interface CheckDocsOptions {
   systemPromptExtra?: string
   /** New in v0.2.0 — see DocsContext. */
   docsContext?: DocsContext
+  /**
+   * For `suggest: 'patch'` or `'replace'`: after the model proposes edits,
+   * the engine validates them against the current file content. Findings
+   * whose edits don't apply are sent back to the model with the failure
+   * reason for a corrective retry. Default 2 retries; set 0 to disable.
+   * Each retry is one additional model call.
+   * (New in v0.3.0.)
+   */
+  maxApplyRetries?: number
 }

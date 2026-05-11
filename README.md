@@ -77,11 +77,15 @@ checkDocs({
 
 Options:
 
-- `suggest: 'analysis' | 'patch'` (default `'analysis'`) — `'patch'` asks the model to also generate suggested unified diffs for each finding. More tokens; slower.
+- `suggest: 'analysis' | 'patch' | 'replace'` (default `'analysis'`):
+  - `'analysis'` — findings only, no edits.
+  - `'patch'` — findings + unified-diff `suggestedPatch`. Apply with `applyPatch`. Brittle to whitespace/context drift.
+  - `'replace'` — findings + find/replace `suggestedEdits`. Apply with `applyEdits`. More reliable than unified diffs; recommended over `'patch'`.
 - `model: string` (default `'claude-opus-4-7'`) — any Claude model ID.
 - `effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max'` (default `'high'`) — passed to `output_config.effort`.
 - `maxDocsFiles: number` (default `25`) — caps how many docs files are fetched and sent to the model. Tighten your mapping globs if you regularly hit this.
 - `systemPromptExtra: string` — appended to the engine's system prompt for repo-specific rules ("treat anything under `internal/` as not user-facing").
+- `maxApplyRetries: number` (default `2`) — for `'patch'` and `'replace'`, the engine validates each proposed edit against the current file content. If edits don't apply, it asks the model to correct them (one model call per retry). Set `0` to disable. Each finding ends up with `applied: true | false` so consumers can route auto-applicable findings to a PR and the rest to manual review.
 
 ### `MappingRule`
 
@@ -116,6 +120,13 @@ interface DocsSource {
     summary: string             // why this doc is stale
     severity: 'high' | 'low'
     suggestedPatch?: string     // unified diff, only when suggest: 'patch'
+    suggestedEdits?: Array<{    // find/replace, only when suggest: 'replace'
+      find: string              // must appear exactly once in the file
+      replace: string
+    }>
+    applied?: boolean           // true if the patch/edits applied cleanly,
+                                // false if they failed even after retries.
+                                // undefined when suggest is 'analysis'.
   }>
   changedFiles: string[]
   matchedSources: string[]
@@ -125,6 +136,22 @@ interface DocsSource {
   usage?: { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens }
 }
 ```
+
+### Apply utilities
+
+```ts
+import { applyEdits, applyPatch } from '@devrelkit/docs-check'
+
+// For suggest: 'replace' findings
+const r1 = applyEdits(currentContent, finding.suggestedEdits)
+// → { ok: true, newContent: '...' } or { ok: false, reason: 'find-not-found' }
+
+// For suggest: 'patch' findings
+const r2 = applyPatch(currentContent, finding.suggestedPatch)
+// → { ok: true, newContent: '...' } or { ok: false, reason: 'patch-did-not-apply' }
+```
+
+`applyEdits` requires each `find` string to occur exactly once in the (current) content; zero or multiple matches are both rejected. `applyPatch` is a strict unified-diff applier — context lines must match the file exactly. Both are pure functions; neither writes to disk.
 
 ### Renderers
 

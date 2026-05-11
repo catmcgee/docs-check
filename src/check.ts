@@ -54,6 +54,7 @@ export async function checkDocs(params: CheckDocsParams): Promise<DocsCheckResul
   )
   const fetchedDocs = docContents.filter((d): d is { path: string; content: string } => d !== null)
 
+  const suggest = options.suggest ?? 'analysis'
   const analysis = await runAnalysis(
     anthropic,
     {
@@ -62,7 +63,7 @@ export async function checkDocs(params: CheckDocsParams): Promise<DocsCheckResul
       matchedSources: resolved.matchedSources,
       matchedDocs: fetchedDocs,
       activeRules: resolved.activeRules,
-      suggest: options.suggest ?? 'analysis',
+      suggest,
       docsContext: options.docsContext,
     },
     options,
